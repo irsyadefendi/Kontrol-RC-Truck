@@ -48,6 +48,7 @@
 #include <esp_app_desc.h>
 #include <esp_random.h>
 #include "rc_ota_format.h"
+#include "rc_usb_protocol.h"
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <ESPmDNS.h>
@@ -654,6 +655,12 @@ static const uint8_t LICENSE_PUBKEY[65] = { 0x04, 0x03, 0xdf, 0xd6, 0x7f, 0x86, 
 
 bool licenseActive = false;
 bool otaInProgress = false;
+uint32_t usbServiceUntil=0;
+bool usbServiceActive() {
+  if(!usbServiceUntil)return false;
+  if((int32_t)(usbServiceUntil-millis())<=0){usbServiceUntil=0;return false;}
+  return true;
+}
 
 String getDeviceIdHex() {
   uint8_t mac[6];
@@ -702,7 +709,7 @@ void loadLicenseState() {
 
 // ===================== FUNGSI KONTROL ENGINE ON/OFF =====================
 void setEngineState(bool turnOn) {
-  if (turnOn && (!licenseActive || otaInProgress)) return;
+  if (turnOn && (!licenseActive || otaInProgress || usbServiceActive())) return;
 
   if (turnOn && contactOn && !engineRunning) {
     engineRunning = true;
@@ -2694,6 +2701,7 @@ uint8_t loginFails = 0;
 unsigned long loginLockMs = 0;
 
 bool requireAuth() {
+  if (usbServiceActive()) { sendJson400("Produksi USB sedang aktif"); return false; }
   if (sessionToken.length() > 0 && server.header("X-Token") == sessionToken) return true;
   sendJson401("Silakan login ulang");
   return false;
@@ -2791,12 +2799,13 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t lengt
     DeserializationError err = deserializeJson(doc, payload, length);
     if (err) return;
 
+    if (usbServiceActive()) return;
     if (doc["auth"].is<const char*>()) {
       wsAuth[num] = sessionToken.length() > 0 && sessionToken == doc["auth"].as<const char*>();
       if (!wsAuth[num]) webSocket.sendTXT(num, "{\"authFail\":1}");
       return;
     }
-    if (!wsAuth[num] || !licenseActive || otaInProgress) return;
+    if (!wsAuth[num] || !licenseActive || otaInProgress || usbServiceActive()) return;
 
     lastCommandMs = millis();
 
@@ -2934,7 +2943,7 @@ void otaFail(const String& error) {
 }
 
 bool otaSafe() {
-  return licenseActive && !contactOn && !engineRunning && engineSeqState==0 &&
+  return licenseActive && !usbServiceActive() && !contactOn && !engineRunning && engineSeqState==0 &&
     throttlePedal==0 && hydraulicDir==0 && fabs(effectiveDriveOutput)<0.01f &&
     digitalRead(PIN_MAIN_RELAY)==LOW;
 }
@@ -3006,6 +3015,87 @@ void handleOtaDone() {
   otaOk=false;
   if(ok){delay(800);ESP.restart();}
   otaInProgress=false;otaError="";
+}
+
+// ===================== PRODUKSI & SERVIS USB (115200 baud) =====================
+// Board remains the authority: every WRITE is checked against its own MAC,
+// product, signature, service lock, and motor/relay safe state.
+char usbLine[RC_USB_LINE_MAX]; size_t usbLineUsed=0; bool usbLineOverflow=false;
+char usbSession[17]={};
+
+bool usbSafe() {
+  if(otaInProgress||contactOn||engineRunning||engineSeqState!=0||
+     throttlePedal!=0||hydraulicDir!=0||fabs(effectiveDriveOutput)>=0.01f||
+     digitalRead(PIN_MAIN_RELAY)!=LOW)return false;
+  for(int i=0;i<MAX_AUX_FEATURES;i++)if(auxFeatures[i].active&&auxFeatures[i].state)return false;
+  return true;
+}
+
+String rcLicenseFingerprint(const String& input) {
+  String code=input;code.trim();while(code.endsWith("="))code.remove(code.length()-1);
+  if(!code.length())return "-";
+  uint8_t hash[32];if(mbedtls_sha256((const uint8_t*)code.c_str(),code.length(),hash,0)!=0)return "-";
+  char hex[65];for(size_t i=0;i<sizeof(hash);i++)snprintf(hex+i*2,3,"%02x",hash[i]);
+  return String(hex);
+}
+
+void usbReply(const char* nonce,const char* result) {
+  Serial.printf("ZRCUSB1 %s %s\n",nonce,result);
+}
+void usbInfo(const char* nonce) {
+  String mac=getDeviceIdHex();if(mac.length()!=12){usbReply(nonce,"ERR MAC_UNAVAILABLE");return;}
+  String saved=prefs.getString("lic_code","");
+  const char* state=licenseActive?"ACTIVE":(saved.length()?"INVALID":"EMPTY");
+  String fp=licenseActive?rcLicenseFingerprint(saved):String("-");
+  Serial.printf("ZRCUSB1 %s OK INFO %c %s %s %s %s %s %s\n",nonce,RC_PRODUCT,mac.c_str(),FW_VERSION,
+     state,usbSafe()?"SAFE":"BUSY",usbServiceActive()?"LOCKED":"FREE",fp.c_str());
+}
+
+void handleUsbLine(char* line) {
+  RcUsbCommand c=rcUsbParse(line);if(!c.nonce)return; // Ignore boot/debug/unknown UART text.
+  if(c.op==RcUsbOp::Invalid){usbReply(c.nonce,"ERR BAD_COMMAND");return;}
+  if(c.op==RcUsbOp::Info){usbInfo(c.nonce);return;}
+  if(c.op==RcUsbOp::Begin){
+    if(!usbSafe()){usbReply(c.nonce,"ERR VEHICLE_BUSY");return;}
+    if(usbServiceActive()&&strcmp(usbSession,c.session)){usbReply(c.nonce,"ERR LOCKED");return;}
+    memcpy(usbSession,c.session,17);usbServiceUntil=millis()+120000UL;
+    // Invalidate all previous Wi-Fi control credentials. No motion resumes
+    // from stale WebSocket packets when the USB service ends.
+    sessionToken="";for(size_t i=0;i<WEBSOCKETS_SERVER_CLIENT_MAX;i++)wsAuth[i]=false;
+    digitalWrite(PIN_MAIN_RELAY,LOW);escDrive.writeMicroseconds(1500);
+    escHydraulic.writeMicroseconds(1500);
+    usbReply(c.nonce,"OK BEGIN");return;
+  }
+  if(!usbServiceActive()||strcmp(usbSession,c.session)){usbReply(c.nonce,"ERR NO_SERVICE");return;}
+  if(c.op==RcUsbOp::End){usbServiceUntil=0;usbSession[0]=0;usbReply(c.nonce,"OK END");return;}
+  if(!usbSafe()){usbReply(c.nonce,"ERR VEHICLE_BUSY");return;}
+  if(c.product[0]!=RC_PRODUCT||getDeviceIdHex()!=String(c.mac)){usbReply(c.nonce,"ERR WRONG_UNIT");return;}
+  String code(c.code),saved=prefs.getString("lic_code","");
+  if(!verifyLicenseSignature(code)){usbReply(c.nonce,"ERR SIGNATURE");return;}
+  // Never silently overwrite an existing valid identity, including legacy.
+  if(saved.length()&&licenseActive){
+    if(rcLicenseFingerprint(saved)==rcLicenseFingerprint(code)){usbReply(c.nonce,"OK WRITE");return;}
+    usbReply(c.nonce,"ERR ALREADY_ACTIVE");return;
+  }
+  if(!prefs.putString("lic_code",code)){usbReply(c.nonce,"ERR NVS_WRITE");return;}
+  String readback=prefs.getString("lic_code","");
+  licenseActive=readback==code&&verifyLicenseSignature(readback);
+  if(!licenseActive){usbReply(c.nonce,"ERR NVS_VERIFY");return;}
+  usbReply(c.nonce,"OK WRITE");
+}
+
+void pollUsbProduction() {
+  // Limit work per loop so arbitrary serial input cannot starve failsafe.
+  for(unsigned n=0;n<96&&Serial.available();++n){
+    int b=Serial.read();if(b<0)break;
+    if(b=='\n'){
+      if(!usbLineOverflow&&usbLineUsed){usbLine[usbLineUsed]=0;handleUsbLine(usbLine);}
+      usbLineUsed=0;usbLineOverflow=false;continue;
+    }
+    if(b=='\r')continue;
+    if(b<32||b>126||usbLineUsed>=RC_USB_LINE_MAX-1){usbLineOverflow=true;continue;}
+    if(!usbLineOverflow)usbLine[usbLineUsed++]=(char)b;
+  }
 }
 
 void setupWebRoutes() {
@@ -3146,6 +3236,7 @@ void setupWebRoutes() {
   });
 
   server.on("/api/login", HTTP_POST, []() {
+    if (usbServiceActive()) { sendJson400("Produksi USB sedang aktif"); return; }
     if (!server.hasArg("plain")) {
       sendJson400("Body JSON tidak ditemukan");
       return;
@@ -3460,6 +3551,7 @@ void setup() {
 }
 
 void loop() {
+  pollUsbProduction();
   server.handleClient();
   webSocket.loop();
 
