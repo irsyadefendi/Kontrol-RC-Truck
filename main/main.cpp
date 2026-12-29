@@ -45,6 +45,9 @@
 #include "mbedtls/sha256.h"
 #include "mbedtls/base64.h"
 #include <esp_mac.h>
+#include <esp_app_desc.h>
+#include <esp_random.h>
+#include "rc_ota_format.h"
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <ESPmDNS.h>
@@ -58,6 +61,10 @@
 #include "rekaman_samples.h"
 #include "start_samples.h"
 #include <esp_system.h>
+
+#define FW_VERSION (esp_app_get_description()->version)
+constexpr char RC_PRODUCT = 'T';
+constexpr const char* RC_PROJECT = "rc_dumptruck";
 
 // ===================== KONFIGURASI PIN UTAMA =====================
 #define PIN_ESC_DRIVE       13  // Sinyal PWM ESC Penggerak
@@ -646,51 +653,46 @@ void sendJson401(const String& message = "Password salah atau akses tidak diizin
 static const uint8_t LICENSE_PUBKEY[65] = { 0x04, 0x03, 0xdf, 0xd6, 0x7f, 0x86, 0xee, 0x4f, 0x49, 0x28, 0x28, 0x74, 0x60, 0xd8, 0x14, 0x0b, 0x45, 0x67, 0x4e, 0x54, 0x78, 0x33, 0xec, 0xef, 0x00, 0x42, 0xd2, 0x86, 0x56, 0xad, 0x18, 0x7e, 0x91, 0xad, 0x3b, 0x1f, 0x84, 0x12, 0xfe, 0xca, 0x74, 0xf4, 0x5d, 0x37, 0xb1, 0x6f, 0xa6, 0x57, 0xa4, 0x38, 0x2d, 0xae, 0xf9, 0x24, 0xac, 0x19, 0xfd, 0x08, 0xb4, 0x8a, 0x2c, 0x2a, 0x3c, 0xc2, 0xb0 };
 
 bool licenseActive = false;
+bool otaInProgress = false;
 
 String getDeviceIdHex() {
   uint8_t mac[6];
-  esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+  if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK) return "";
   char buf[13];
   snprintf(buf, sizeof(buf), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   return String(buf);
 }
 
-bool verifyLicenseSignature(const String& codeIn) {
-  String code = codeIn;
-  code.trim();
-  while (code.length() % 4 != 0) code += '=';
-
-  uint8_t sig[64];
-  size_t olen = 0;
-  if (mbedtls_base64_decode(sig, sizeof(sig), &olen, (const unsigned char*)code.c_str(), code.length()) != 0 || olen != 64) {
-    return false;
-  }
-
-  uint8_t mac[6];
-  esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+bool verifyRawSignature(const uint8_t* message,size_t size,const uint8_t* sig) {
   uint8_t hash[32];
-  mbedtls_sha256(mac, sizeof(mac), hash, 0);
-
-  mbedtls_ecp_group grp;
-  mbedtls_ecp_point Q;
-  mbedtls_mpi r, s;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_ecp_point_init(&Q);
-  mbedtls_mpi_init(&r);
-  mbedtls_mpi_init(&s);
-
-  bool ok = false;
-  if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-      mbedtls_ecp_point_read_binary(&grp, &Q, LICENSE_PUBKEY, sizeof(LICENSE_PUBKEY)) == 0 &&
-      mbedtls_mpi_read_binary(&r, sig, 32) == 0 &&
-      mbedtls_mpi_read_binary(&s, sig + 32, 32) == 0) {
-    ok = (mbedtls_ecdsa_verify(&grp, hash, sizeof(hash), &Q, &r, &s) == 0);
-  }
-  mbedtls_ecp_group_free(&grp);
-  mbedtls_ecp_point_free(&Q);
-  mbedtls_mpi_free(&r);
-  mbedtls_mpi_free(&s);
+  if (mbedtls_sha256(message,size,hash,0)!=0) return false;
+  mbedtls_ecp_group grp; mbedtls_ecp_point Q; mbedtls_mpi r,s;
+  mbedtls_ecp_group_init(&grp); mbedtls_ecp_point_init(&Q); mbedtls_mpi_init(&r); mbedtls_mpi_init(&s);
+  bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1)==0 &&
+    mbedtls_ecp_point_read_binary(&grp,&Q,LICENSE_PUBKEY,sizeof(LICENSE_PUBKEY))==0 &&
+    mbedtls_mpi_read_binary(&r,sig,32)==0 && mbedtls_mpi_read_binary(&s,sig+32,32)==0 &&
+    mbedtls_ecdsa_verify(&grp,hash,sizeof(hash),&Q,&r,&s)==0;
+  mbedtls_ecp_group_free(&grp); mbedtls_ecp_point_free(&Q); mbedtls_mpi_free(&r); mbedtls_mpi_free(&s);
   return ok;
+}
+
+bool verifyLicenseSignature(const String& codeIn) {
+  if (codeIn.length()>110) return false;
+  String code=codeIn; code.trim();
+  const String prefix=String("ZRC2.")+RC_PRODUCT+".";
+  bool v2=code.startsWith("ZRC2.");
+  if(v2){ if(!code.startsWith(prefix))return false; code.remove(0,prefix.length()); }
+  if(code.length()!=86 && code.length()!=88) return false;
+  while(code.length()%4)code+='=';
+  uint8_t sig[64];size_t olen=0;
+  if(mbedtls_base64_decode(sig,sizeof(sig),&olen,(const unsigned char*)code.c_str(),code.length())!=0 || olen!=64)return false;
+  uint8_t mac[6]; if(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP)!=ESP_OK)return false;
+  if(v2){
+    String msg=String("ZRC-LICENSE-V2|")+RC_PRODUCT+"|"+getDeviceIdHex();
+    return verifyRawSignature((const uint8_t*)msg.c_str(),msg.length(),sig);
+  }
+  // Compatible with the previously printed MAC-only activation cards.
+  return verifyRawSignature(mac,sizeof(mac),sig);
 }
 
 void loadLicenseState() {
@@ -700,7 +702,7 @@ void loadLicenseState() {
 
 // ===================== FUNGSI KONTROL ENGINE ON/OFF =====================
 void setEngineState(bool turnOn) {
-  if (turnOn && !licenseActive) return;
+  if (turnOn && (!licenseActive || otaInProgress)) return;
 
   if (turnOn && contactOn && !engineRunning) {
     engineRunning = true;
@@ -1465,9 +1467,14 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <button id="tabBtnVeh" class="sec" onclick="switchTab('veh')">Suara &amp; Modul</button>
         <button id="tabBtnUi" class="sec" onclick="switchTab('ui')">Tampilan</button>
         <button id="tabBtnAux" class="sec" onclick="switchTab('aux')">Pin Ekstra</button>
+        <button id="tabBtnUpd" class="sec" onclick="switchTab('upd')">Pembaruan</button>
       </div>
 
       <!-- TAB 1: JARINGAN -->
+      <div id="tabUpd" class="hidden">
+        <p>Download paket OTA RC dari <a href="https://lisensirc.zetta3dofficialstore.com/" target="_blank" rel="noopener">website lisensi</a> saat HP online.</p>
+        <p>Hubungkan kembali ke Wi-Fi perangkat, matikan mesin dan kontak, lalu <a href="/update">Upload pembaruan bertanda tangan</a>.</p>
+      </div>
       <div id="tabNet">
         <div class="form-row">
           <div class="lbl">Nama Host / WiFi SSID Truk</div>
@@ -2307,7 +2314,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       document.getElementById('settingsModal').classList.add('hidden');
     }
     function switchTab(t) {
-      ['net', 'gear', 'veh', 'ui', 'aux'].forEach(k => {
+      ['net', 'gear', 'veh', 'ui', 'aux', 'upd'].forEach(k => {
         document.getElementById('tab' + k.charAt(0).toUpperCase() + k.slice(1)).classList.toggle('hidden', k !== t);
         document.getElementById('tabBtn' + k.charAt(0).toUpperCase() + k.slice(1)).classList.toggle('sec', k !== t);
       });
@@ -2442,7 +2449,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 )rawliteral";
 
 const char SW_JS[] PROGMEM = R"rawliteral(
-const CACHE_NAME = 'rc-dumptruck-pwa-v6-0';
+const CACHE_NAME = 'zetta-rc-t-signed-ota-v2';
 const PRECACHE_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -2789,7 +2796,7 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t lengt
       if (!wsAuth[num]) webSocket.sendTXT(num, "{\"authFail\":1}");
       return;
     }
-    if (!wsAuth[num]) return;
+    if (!wsAuth[num] || !licenseActive || otaInProgress) return;
 
     lastCommandMs = millis();
 
@@ -2885,74 +2892,120 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t lengt
   }
 }
 
-// ===================== UPDATE FIRMWARE (OTA) =====================
-const char OTA_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><meta charset="utf-8">
+// ===================== SIGNED FIRMWARE UPDATE (OTA) =====================
+const char OTA_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="id"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Update Firmware</title>
-<h3>Update Firmware</h3>
-<p><input type="password" id="pw" placeholder="Password web"></p>
-<p><input type="file" id="fw" accept=".bin"></p>
-<button onclick="go()">UPDATE</button>
-<p id="st"></p>
-<script>
-async function go() {
-  const st = document.getElementById('st'), f = document.getElementById('fw').files[0];
-  if (!f) { st.textContent = 'Pilih file .bin'; return; }
-  try {
-    const r = await fetch('/api/login', { method: 'POST',
-      body: JSON.stringify({ password: document.getElementById('pw').value }) });
-    const d = await r.json();
-    if (!d.token) { st.textContent = d.message; return; }
-    const x = new XMLHttpRequest(), body = new FormData();
-    body.append('fw', f);
-    x.open('POST', '/api/ota');
-    x.setRequestHeader('X-Token', d.token);
-    x.upload.onprogress = e => st.textContent = 'Mengirim ' + Math.round(e.loaded * 100 / e.total) + '%';
-    x.onload = () => { try { st.textContent = JSON.parse(x.responseText).message; } catch (e) { st.textContent = 'Gagal'; } };
-    x.onerror = () => st.textContent = 'Koneksi terputus';
-    x.send(body);
-  } catch (e) { st.textContent = 'Gagal terhubung'; }
+<title>Zetta RC — Update Firmware</title><style>
+body{font-family:Arial,sans-serif;max-width:520px;margin:24px auto;padding:16px;background:#f6f7f9;color:#1d1f24;border-top:3px solid #f6821f}main{background:white;border:1px solid #e5e7eb;padding:16px;border-radius:8px}h2{font-size:1.2rem}input,button{box-sizing:border-box;width:100%;margin:8px 0;padding:10px;border:1px solid #d1d5db;border-radius:6px}button{background:#f6821f;color:#fff;font-weight:bold}a{color:#b45309}p{font-size:.85rem;line-height:1.5}progress{width:100%}</style>
+<main><h2>Zetta RC — Update Firmware</h2><p>Matikan kontak dan mesin. Lepaskan beban penggerak, pastikan unit stabil dan baterai cukup.</p>
+<p><a href="https://lisensirc.zetta3dofficialstore.com/" target="_blank" rel="noopener">Download firmware online</a> saat HP terhubung ke internet, lalu sambungkan kembali ke Wi-Fi ESP32.</p>
+<label>Password web<input type="password" id="pw" autocomplete="current-password"></label>
+<label>Paket firmware bertanda tangan (.zrc)<input type="file" id="fw" accept=".zrc"></label>
+<button id="go" onclick="go()">VERIFIKASI &amp; UPDATE</button><progress id="pr" max="100" value="0"></progress><p id="st" role="status"></p>
+<p><a href="/">Kembali ke kontrol RC</a></p></main><script>
+async function go(){
+ const st=document.getElementById('st'),f=document.getElementById('fw').files[0],btn=document.getElementById('go');
+ if(!f||!f.name.toLowerCase().endsWith('.zrc')){st.textContent='Pilih paket .zrc dari website lisensi';return}
+ if(!confirm('Pastikan kendaraan diam dan kontak OFF. Lanjutkan?'))return;
+ btn.disabled=true;st.textContent='Memeriksa login...';
+ try{
+ const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});
+ const d=await r.json();if(!d.token){st.textContent=d.message;btn.disabled=false;return}
+ const x=new XMLHttpRequest(),body=new FormData();body.append('fw',f);x.open('POST','/api/ota');x.setRequestHeader('X-Token',d.token);
+ x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);document.getElementById('pr').value=p;st.textContent='Mengirim '+p+'%'}};
+ x.onload=()=>{try{st.textContent=JSON.parse(x.responseText).message}catch{st.textContent='Periksa versi perangkat setelah tersambung kembali'}btn.disabled=false};
+ x.onerror=()=>{st.textContent='Koneksi terputus. Periksa versi setelah tersambung kembali.';btn.disabled=false};x.send(body);
+ }catch(e){st.textContent='Gagal terhubung';btn.disabled=false}
 }
-</script>)rawliteral";
+</script></html>)rawliteral";
 
-bool otaOk = false;
+bool otaOk=false, otaWriting=false, otaHashActive=false;
 String otaError;
+uint8_t otaPrefix[RC_PACKAGE_PREFIX], otaImagePrefix[112];
+size_t otaPrefixUsed=0, otaImagePrefixUsed=0;
+uint32_t otaSize=0, otaSeq=0, otaWritten=0;
+mbedtls_sha256_context otaHash;
 
-void handleOtaUpload() {
-  HTTPUpload &up = server.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    otaOk = false;
-    otaError = "";
-    if (sessionToken.length() == 0 || server.header("X-Token") != sessionToken) otaError = "Silakan login ulang";
-    else if (adminPassword == "123456") otaError = "Ganti password web bawaan dulu";
-    else if (engineRunning) otaError = "Matikan mesin dulu";
-    else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) otaError = Update.errorString();
-  } else if (otaError.length() > 0) {
-    return;
-  } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
-      otaError = Update.errorString();
-      Update.abort();
-    }
-  } else if (up.status == UPLOAD_FILE_END) {
-    if (Update.end(true)) otaOk = true;
-    else otaError = Update.errorString();
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
-    otaError = "Upload dibatalkan";
-  }
+void otaFail(const String& error) {
+  if(otaWriting)Update.abort();
+  if(otaHashActive)mbedtls_sha256_free(&otaHash);
+  otaWriting=false;otaHashActive=false;otaOk=false;otaError=error;
+  // Do not unlock motion until request completes (or is aborted).
 }
 
-void handleOtaDone() {
-  JsonDocument doc;
-  doc["message"] = otaOk ? "Update berhasil, ESP32 restart"
-                         : (otaError.length() > 0 ? otaError : String("Tidak ada file"));
-  sendJsonResponse(otaOk ? 200 : 400, doc);
-  if (otaOk) {
-    delay(800);
-    ESP.restart();
+bool otaSafe() {
+  return licenseActive && !contactOn && !engineRunning && engineSeqState==0 &&
+    throttlePedal==0 && hydraulicDir==0 && fabs(effectiveDriveOutput)<0.01f &&
+    digitalRead(PIN_MAIN_RELAY)==LOW;
+}
+
+void otaFeed(uint8_t* buf,size_t len) {
+  if(!otaInProgress||otaError.length())return;
+  if(!otaSafe()){otaFail("Kendaraan harus berhenti dan kontak OFF");return;}
+  if(otaPrefixUsed<RC_PACKAGE_PREFIX){
+    size_t take=min(len,RC_PACKAGE_PREFIX-otaPrefixUsed);
+    memcpy(otaPrefix+otaPrefixUsed,buf,take);otaPrefixUsed+=take;buf+=take;len-=take;
+    if(otaPrefixUsed<RC_PACKAGE_PREFIX)return;
+    uint32_t installed=rcVersionSequence(FW_VERSION);
+    if(!rcHeaderValid(otaPrefix,RC_PRODUCT,installed,otaSeq,otaSize)||
+       !verifyRawSignature(otaPrefix,RC_HEADER_LEN,otaPrefix+RC_HEADER_LEN)){
+      otaFail("Tanda tangan, produk, versi atau ukuran paket tidak valid");return;
+    }
+    if(!Update.begin(otaSize)){otaFail(Update.errorString());return;}
+    otaWriting=true;mbedtls_sha256_init(&otaHash);otaHashActive=true;
+    if(mbedtls_sha256_starts(&otaHash,0)!=0){otaFail("Gagal memulai hash");return;}
   }
-  otaError = "";
+  if(!len)return;
+  if(len>otaSize-otaWritten){otaFail("Ukuran file tidak sesuai manifest");return;}
+  if(otaImagePrefixUsed<sizeof(otaImagePrefix)){
+    size_t take=min(len,sizeof(otaImagePrefix)-otaImagePrefixUsed);
+    memcpy(otaImagePrefix+otaImagePrefixUsed,buf,take);otaImagePrefixUsed+=take;
+    if(otaImagePrefixUsed==sizeof(otaImagePrefix)&&!rcImagePrefixValid(otaImagePrefix,RC_PROJECT,otaSeq)){
+      otaFail("Binary tidak cocok dengan produk dan versi");return;
+    }
+  }
+  if(mbedtls_sha256_update(&otaHash,buf,len)!=0){otaFail("Gagal memeriksa hash");return;}
+  if(Update.write(buf,len)!=len){otaFail(Update.errorString());return;}
+  otaWritten+=len;
+}
+void handleOtaUpload() {
+  HTTPUpload& up=server.upload();
+  if(up.status==UPLOAD_FILE_START){
+    if(otaWriting||otaHashActive)otaFail("Upload sebelumnya belum selesai");
+    otaOk=false;otaError="";otaPrefixUsed=otaImagePrefixUsed=0;otaSize=otaSeq=otaWritten=0;otaInProgress=false;
+    if(sessionToken.length()==0||server.header("X-Token")!=sessionToken){otaError="Silakan login ulang";return;}
+    if(adminPassword=="123456"||adminPassword.length()<4){otaError="Ganti password web bawaan dulu";return;}
+    if(!otaSafe()){otaError="Lisensi harus aktif, kendaraan diam, mesin dan kontak OFF";return;}
+    otaInProgress=true;
+    // Physical outputs made safe before any blocking flash operation.
+    digitalWrite(PIN_MAIN_RELAY,LOW);escDrive.writeMicroseconds(1500);
+    escHydraulic.writeMicroseconds(1500);
+  }else if(up.status==UPLOAD_FILE_ABORTED){
+    otaFail("Upload dibatalkan");otaInProgress=false;
+  }else if(up.status==UPLOAD_FILE_WRITE){
+    otaFeed(up.buf,up.currentSize);
+  }else if(up.status==UPLOAD_FILE_END){
+    if(otaError.length())return;
+    if(!otaInProgress||!otaWriting||!otaHashActive||otaWritten!=otaSize||
+       otaImagePrefixUsed!=sizeof(otaImagePrefix)||!otaSafe()){
+      otaFail("Paket tidak lengkap atau kendaraan tidak aman");return;
+    }
+    uint8_t hash[32];
+    bool match=mbedtls_sha256_finish(&otaHash,hash)==0 && memcmp(hash,otaPrefix+20,32)==0;
+    mbedtls_sha256_free(&otaHash);otaHashActive=false;
+    if(!match){otaFail("Hash firmware tidak valid; pembaruan dibatalkan");return;}
+    if(!Update.end(false)){otaFail(Update.errorString());return;}
+    otaWriting=false;otaOk=true;
+  }
+}
+void handleOtaDone() {
+  JsonDocument doc;bool ok=otaOk&&otaInProgress;
+  if(!ok&&otaWriting)otaFail("Upload belum lengkap");
+  doc["message"]=ok?"Update terverifikasi. ESP32 akan restart.":(otaError.length()?otaError:String("Tidak ada paket valid"));
+  sendJsonResponse(ok?200:400,doc);
+  otaOk=false;
+  if(ok){delay(800);ESP.restart();}
+  otaInProgress=false;otaError="";
 }
 
 void setupWebRoutes() {
@@ -2962,7 +3015,7 @@ void setupWebRoutes() {
     if (deserializeJson(body, server.arg("plain"))) { sendJson400("Data tidak valid"); return; }
     String code = body["code"].as<String>();
     if (!verifyLicenseSignature(code)) { sendJson401("Kode lisensi tidak cocok untuk unit ini"); return; }
-    prefs.putString("lic_code", code);
+    if (!prefs.putString("lic_code", code)) { sendJson400("Gagal menyimpan lisensi"); return; }
     licenseActive = true;
     JsonDocument ok;
     ok["status"] = "ok";
@@ -2971,6 +3024,7 @@ void setupWebRoutes() {
   });
 
   server.on("/update", HTTP_GET, []() {
+    server.sendHeader("Cache-Control", "no-store");
     server.send_P(200, "text/html; charset=utf-8", OTA_HTML);
   });
   server.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
@@ -3042,6 +3096,9 @@ void setupWebRoutes() {
     doc["mdns"] = mdnsHost + ".local";
     doc["deviceId"] = getDeviceIdHex();
     doc["licenseActive"] = licenseActive;
+    doc["version"] = FW_VERSION;
+    doc["product"] = RC_PRODUCT == 'B' ? "B" : "T";
+    doc["signedOta"] = true;
 
     JsonObject veh = doc["veh"].to<JsonObject>();
     veh["eng"] = engineRunning;
@@ -3106,8 +3163,12 @@ void setupWebRoutes() {
     }
     if (pw == adminPassword) {
       loginFails = 0;
-      if (sessionToken.length() == 0)
-        sessionToken = String(esp_random(), HEX) + String(esp_random(), HEX);
+      if (sessionToken.length() == 0) {
+        uint8_t rnd[16]; char token[33];
+        esp_fill_random(rnd, sizeof(rnd));
+        for (size_t i=0;i<sizeof(rnd);i++) snprintf(token+i*2,3,"%02x",rnd[i]);
+        sessionToken = String(token);
+      }
       JsonDocument okDoc;
       okDoc["status"] = "ok";
       okDoc["code"] = 200;

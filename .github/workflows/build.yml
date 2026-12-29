@@ -1,0 +1,25 @@
+name: ESP-IDF firmware build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['main/**', 'components/**', 'CMakeLists.txt', 'sdkconfig*', 'dependencies.lock', 'partitions.csv', 'get_libs.cmake', '.github/workflows/build.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ESP32 application
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          idf.py build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zetta-rc-truck-unsigned
+          path: build/rc_dumptruck.bin
+          if-no-files-found: error
